@@ -813,6 +813,8 @@ const buscar=(M,re,maxR)=>{for(let r=0;r<Math.min(M.length,maxR||60);r++)for(let
 function detectar(wb,nombre){
   const sheets=wb.SheetNames.map(n=>({n,M:hojaMatriz(wb.Sheets[n])}));
   const txt=s=>s.M.slice(0,15).flat().filter(v=>v!=null).map(String).join(" | ");
+  // Cuadro de dividendos pagados (Excel propio, hoja "Detalle": Fecha de pago | Sociedad | … | Monto pagado)
+  for(const s of sheets){const t=txt(s);if(/fecha de pago/i.test(t)&&/sociedad/i.test(t)&&/monto pagado/i.test(t))return {tipo:"dividendos",hoja:s.n,formato:"cuadro"};}
   for(const s of sheets){
     const t=txt(s), tn=nrm(t);
     if(/fecha de contabilizaci/i.test(t)&&/contrapartida/i.test(t)&&/dividend/i.test(t+" "+(nombre||"")))return {tipo:"dividendos",hoja:s.n};
@@ -1231,6 +1233,31 @@ function leerMayorDividendos(wb,hoja){
   return {filas,omit:[...omit],traspasos};
 }
 
+// ---------- Cuadro de dividendos pagados (Excel propio, acumulado del año) ----------
+// Hoja "Detalle": una fila por pago → Fecha de pago | Sociedad | Grupo dashboard | Monto pagado (USD). Solo pagos (sin declarados).
+function leerCuadroDividendos(wb,hoja){
+  const M=hojaMatriz(wb.Sheets[hoja]);
+  const low=v=>String(v==null?"":v).normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase().trim();
+  let hr=-1;for(let r=0;r<Math.min(M.length,15);r++)if((M[r]||[]).some(v=>/^fecha de pago/.test(low(v)))){hr=r;break;}
+  if(hr<0)throw new Error("No se encontró el encabezado \"Fecha de pago\"");
+  const H=M[hr].map(low),cF=H.findIndex(x=>/^fecha de pago/.test(x)),cS=H.findIndex(x=>/^sociedad/.test(x)),cM=H.findIndex(x=>/^monto pagado/.test(x));
+  if(cS<0||cM<0)throw new Error("Faltan columnas (Sociedad o Monto pagado)");
+  const fecha=v=>{if(v==null||v==="")return "";
+    if(typeof v==="number"){const o=XLSXlib().SSF.parse_date_code(v);return o?o.y+"-"+pad2(o.m)+"-"+pad2(o.d):"";}
+    if(v instanceof Date)return v.getFullYear()+"-"+pad2(v.getMonth()+1)+"-"+pad2(v.getDate());
+    let x=/^\s*(\d{1,2})\/(\d{1,2})\/(\d{4})\s*$/.exec(String(v));if(x)return x[3]+"-"+pad2(+x[2])+"-"+pad2(+x[1]);
+    x=/^\s*(\d{4})-(\d{2})-(\d{2})/.exec(String(v));return x?x[1]+"-"+x[2]+"-"+x[3]:"";};
+  const socDe=s=>{const n=nrm(s);for(const[re,nom]of DIV_SOC)if(re.test(n))return nom;const k=sociedadDe(s);return k==="Bobcat"?"Bobcat (Fusión)":k;};
+  const filas=[],omit=new Set();
+  for(let r=hr+1;r<M.length;r++){const R=M[r]||[];const f=fecha(R[cF]);if(!f)continue;const suc=clean(R[cS]);if(!suc)continue;
+    const m=num(R[cM])||0;if(Math.abs(m)<0.005)continue;
+    if(fueraDeAlcance(suc)){omit.add(titleCase(suc));continue;}
+    filas.push({f,soc:socDe(suc),acc:"",info:"Cuadro de dividendos pagados",trans:"",org:"",tipo:"pago",monto:r2(m)});}
+  if(!filas.length)throw new Error("No se encontraron pagos de dividendos");
+  filas.sort((a,b)=>a.f.localeCompare(b.f)||a.soc.localeCompare(b.soc));
+  return {filas,omit:[...omit],traspasos:0};
+}
+
 // Procesa un workbook ya abierto y lo integra en el dataset. Devuelve el registro para la bitácora.
 function integrar(D,wb,nombre){
   const det=detectar(wb,nombre);const reg={archivo:nombre,tipo:det.tipo,detalle:"",ok:true};
@@ -1256,9 +1283,9 @@ function integrar(D,wb,nombre){
       reg.detalle=`${x.per} · ${x.filas.length} saldos · ${n} entre sociedades del grupo`;}
     else if(det.tipo==="inquilinos"){const q=leerInquilinos(wb,det.hoja,nombre);if(!q.per)throw new Error("No se pudo determinar el mes del informe");if(!q.soc)throw new Error("No se identificó la sociedad en el nombre del archivo");if(fueraDeAlcance(q.soc))throw errFuera(q.soc);
       D.INQ=D.INQ.filter(x=>!(x.soc===q.soc&&x.per===q.per));D.INQ.push(q);reg.sociedad=q.soc;reg.periodo=q.per;reg.detalle=`${q.soc} · ${q.per} · ${q.u.length} unidades`;}
-    else if(det.tipo==="dividendos"){const x=leerMayorDividendos(wb,det.hoja);D.DIVM={archivo:nombre,filas:x.filas};
+    else if(det.tipo==="dividendos"){const cu=det.formato==="cuadro",x=cu?leerCuadroDividendos(wb,det.hoja):leerMayorDividendos(wb,det.hoja);D.DIVM={archivo:nombre,filas:x.filas,origen:cu?"cuadro":"mayor"};
       const P=x.filas.filter(f=>f.tipo==="pago"),tot=P.reduce((t,f)=>t+f.monto,0),ult=x.filas[x.filas.length-1].f;
-      reg.detalle=`${P.length} pagos de dividendos por $${Math.round(tot).toLocaleString("en-US")} y ${x.filas.length-P.length} declaraciones, hasta el ${ult}`+(x.omit.length?` · se omite ${x.omit.join(", ")} (fuera del reporte)`:"")+(x.traspasos?` · ${x.traspasos} asientos de fusión no cuentan`:"");}
+      reg.detalle=`${P.length} pagos de dividendos por $${Math.round(tot).toLocaleString("en-US")}${x.filas.length>P.length?` y ${x.filas.length-P.length} declaraciones`:""}, hasta el ${ult}`+(cu?" (cuadro de dividendos)":"")+(x.omit.length?` · se omite ${x.omit.join(", ")} (fuera del reporte)`:"")+(x.traspasos?` · ${x.traspasos} asientos de fusión no cuentan`:"");}
     else{reg.ok=false;reg.detalle="No se reconoció el tipo de reporte; se omite.";}
   }catch(e){reg.ok=false;reg.detalle=(e.fuera?"":"Error: ")+e.message;}
   D.archivos=D.archivos.filter(a=>a.archivo!==nombre);D.archivos.push(reg);
@@ -2086,7 +2113,7 @@ function divEnt(soc,es){if(es.includes(soc))return soc;if(DIV_FUS.test(nrm(soc))
 const mesCorto=f=>MC[+f.slice(5,7)-1]+"-"+f.slice(2,4);
 function divAnio(){const y=S.period.slice(0,4),fin=perEnd(),es=ents(),sel=new Set(selEnts()),todo=S.entity==="__ALL__"&&!S.sel;
   if(DIVM){const F=DIVM.filas.filter(f=>f.f.slice(0,4)===y&&f.f<=fin).map(f=>({...f,ent:divEnt(f.soc,es)})).filter(f=>todo||sel.has(f.ent));
-    return {fuente:"mayor",archivo:DIVM.archivo,pagos:F.filter(f=>f.tipo==="pago"),decl:F.filter(f=>f.tipo==="declarado")};}
+    return {fuente:DIVM.origen==="cuadro"?"cuadro":"mayor",archivo:DIVM.archivo,pagos:F.filter(f=>f.tipo==="pago"),decl:F.filter(f=>f.tipo==="declarado")};}
   const pagos=[];
   Object.keys(PERIODS).filter(k=>k.startsWith(y)&&k<=S.period&&PERIODS[k].has).forEach(k=>inPeriod(k,()=>{const ee=ents();selEnts().filter(e=>ee.includes(e)).forEach(e=>{
     const v=(rows4(e)["205004"]||[0,0])[1];if(Math.abs(v)>=0.5)pagos.push({f:k+"-"+String(new Date(+k.slice(0,4),+k.slice(5,7),0).getDate()),soc:e,ent:e,acc:"",info:"Débitos del mes a la cuenta 205004",tipo:"pago",monto:v});});}));
@@ -2101,7 +2128,7 @@ function renderDivAnio(DV,tot,p){
   const socs=Object.values(G).sort((a,b)=>b.tot-a.tot);
   const sumF=a=>(a||[]).reduce((t,f)=>t+f.monto,0);
   const lin=a=>a.map(f=>[`${fDt(f.f)} · ${f.acc||"sin accionista"}`,f.monto]);
-  const formula=DV.fuente==="mayor"?"Pagos a accionistas registrados en la cuenta 205004 (dividendos por pagar), según el mayor general. Montos netos; el impuesto va en la 203008.":"Débitos a la cuenta 205004 de los meses con balance cargado. Falta el mayor de dividendos para cubrir los meses sin balance.";
+  const formula=DV.fuente==="cuadro"?"Pagos de dividendos a accionistas según el cuadro de dividendos pagados del año (acumulado al cierre del mes).":DV.fuente==="mayor"?"Pagos a accionistas registrados en la cuenta 205004 (dividendos por pagar), según el mayor general. Montos netos; el impuesto va en la 203008.":"Débitos a la cuenta 205004 de los meses con balance cargado. Falta el mayor de dividendos para cubrir los meses sin balance.";
   // Explicación de la tarjeta: cada pago por sociedad y mes
   const porSM={};DV.pagos.forEach(f=>{const k=f.f.slice(0,7)+"|"+f.soc;porSM[k]=(porSM[k]||0)+f.monto;});
   EXPL.divAnio={titulo:"Dividendos pagados en el año · ene–"+p.short,formula:formula+" Clic en la tarjeta para ver el cuadro por sociedad y mes.",
@@ -2113,7 +2140,7 @@ function renderDivAnio(DV,tot,p){
   const totM=meses.map(mk=>DV.pagos.filter(f=>f.f.startsWith(mk)));
   box.innerHTML=`<thead><tr><th>Sociedad</th>${meses.map(mk=>`<th>${mesCorto(mk)}</th>`).join("")}<th>Total</th></tr></thead><tbody>`+
     socs.map((g,i)=>`<tr><td>${escH(g.soc)}${g.bob?'<span class="tag" title="Sociedad fusionada en Bobcat (Fusión)">Bobcat</span>':""}</td>`+meses.map((mk,j)=>{const a=g.m[mk];if(!a)return td(0);
-      const k="dv"+i+"_"+j;EXPL[k]={titulo:`${g.soc} · ${mesCorto(mk)}`,formula:"Pagos de dividendos del mes (cuenta 205004).",lineas:lin(a),total:sumF(a)};return td(sumF(a),k);}).join("")+
+      const k="dv"+i+"_"+j;EXPL[k]={titulo:`${g.soc} · ${mesCorto(mk)}`,formula:"Pagos de dividendos del mes"+(DV.fuente==="cuadro"?".":" (cuenta 205004)."),lineas:lin(a),total:sumF(a)};return td(sumF(a),k);}).join("")+
       (()=>{const k="dvt"+i;EXPL[k]={titulo:`${g.soc} · ene–${p.short}`,formula:"Pagos de dividendos del año.",lineas:lin(Object.values(g.m).flat().sort((a,b)=>a.f.localeCompare(b.f))),total:g.tot};return `<td class="key" data-t="n" data-v="${g.tot}" data-exp="${k}" tabindex="0">${fmt(g.tot)}</td>`;})()+"</tr>").join("")+
     `<tr class="tot"><td>Total</td>${totM.map((a,j)=>{if(!a.length)return td(0);const k="dvm"+j;EXPL[k]={titulo:`Total · ${mesCorto(meses[j])}`,formula:"Pagos de dividendos del mes, todas las sociedades.",lineas:a.map(f=>[`${fDt(f.f)} · ${f.soc}`,f.monto]),total:sumF(a)};return td(sumF(a),k);}).join("")}<td class="key" data-t="n" data-v="${tot}" data-exp="divAnio" tabindex="0">${fmt(tot)}</td></tr></tbody>`;
   // Detalle de cada pago
@@ -2124,7 +2151,7 @@ function renderDivAnio(DV,tot,p){
   const pp=Object.entries(pend).filter(([,v])=>v>=0.5).sort((a,b)=>b[1]-a[1]);
   const fus=[...new Set(socs.filter(g=>g.bob).map(g=>g.soc))];
   document.getElementById("divAnioNote").innerHTML=[
-    DV.fuente==="mayor"?`Fuente: ${escH(DV.archivo)} (cuenta 205004). Montos netos pagados a los accionistas.`:`Fuente: balances de comprobación cargados (débitos a 205004). <b>Solo incluye los meses con balance</b>; sube el mayor general de la cuenta 205004 para tener el año completo.`,
+    DV.fuente==="cuadro"?`Fuente: ${escH(DV.archivo)} (cuadro de dividendos pagados).`:DV.fuente==="mayor"?`Fuente: ${escH(DV.archivo)} (cuenta 205004). Montos netos pagados a los accionistas.`:`Fuente: balances de comprobación cargados (débitos a 205004). <b>Solo incluye los meses con balance</b>; sube el mayor general de la cuenta 205004 para tener el año completo.`,
     fus.length?`${fus.join(", ")} forman parte de Bobcat (Fusión); sus pagos se muestran con su nombre original.`:"",
     pp.length?`Declarados en el año y pendientes de pago al cierre de ${p.short} (no se suman al total): ${pp.map(([s,v])=>`${escH(s)} ${fmt(v)}`).join(" · ")}.`:""].filter(Boolean).join("<br>");
 }
@@ -2186,10 +2213,12 @@ function renderVal(){
 // Pantera Real Estate (fuera de las sociedades con balance) y los préstamos de accionistas no se eliminan.
 function icSocDe(n,es){const k=nrm(String(n).replace(/\(.*?\)/g,""));return es.find(e=>e===n)||es.find(e=>e.startsWith(n+" ("))||es.find(e=>nrm(e.replace(/\(.*?\)/g,""))===k)||null;}
 // Líneas "Rel - X" de los auxiliares del mes: 103003 en CxC (X le debe a la sociedad) y 201003 en CxP (la sociedad le debe a X)
+// Nombre de la contraparte en el auxiliar: sin el prefijo "Rel -" ni el S.A. / Inc. / Corp. del final
+function icNom(n){return String(n||"").replace(/^\s*rel(?:\.|\b)\s*[-–:]?\s*/i,"").replace(/,?\s*(S\.?\s*A\.?|Inc\.?|Corp\.?)\s*$/i,"").trim();}
 function icAux(per){const o=[];(DS.AUX||[]).filter(a=>a.per===per).forEach(a=>a.cuentas.forEach(c=>{
   const lado=a.tipo==="cxc"&&c.cuenta==="103003"?"cxc":a.tipo==="cxp"&&c.cuenta==="201003"?"cxp":null;if(!lado)return;
-  c.filas.forEach(f=>{const m=String(f.nombre||"").match(/^\s*rel(?:\.|\b)\s*[-–:]?\s*(.+)$/i);if(!m||Math.abs(+f.saldo||0)<0.005)return;
-    const otra=m[1].trim(),v=Math.abs(+f.saldo);o.push(lado==="cxc"?{deudor:otra,acreedor:a.soc,lado,monto:v}:{deudor:a.soc,acreedor:otra,lado,monto:v});});}));
+  c.filas.forEach(f=>{if(Math.abs(+f.saldo||0)<0.005)return;const otra=icNom(f.nombre);if(!otra)return;
+    const v=Math.abs(+f.saldo);o.push(lado==="cxc"?{deudor:otra,acreedor:a.soc,lado,monto:v}:{deudor:a.soc,acreedor:otra,lado,monto:v});});}));
   return o;}
 // Saldos entre relacionadas del mes: detalle de compañías relacionadas + líneas "Rel" de los auxiliares.
 // Para cada pareja se compara lo que registra quien cobra (auxiliar CxC 103003) con lo que registra quien debe
@@ -2200,9 +2229,13 @@ function icRows(per){const es=BAL[per]?Object.keys(BAL[per]):[];
   icAux(per).forEach(x=>{const k=kN(x.deudor,x.acreedor,"relacionada");let r=M.get(k);
     if(!r){r={deudor:x.deudor.replace(/,?\s*(S\.?\s*A\.?|Inc\.?|Corp\.?)\s*$/i,""),acreedor:x.acreedor.replace(/,?\s*(S\.?\s*A\.?|Inc\.?|Corp\.?)\s*$/i,""),tipo:"relacionada",monto:0,det:null,cxc:null,cxpAux:null};M.set(k,r);}
     if(x.lado==="cxc")r.cxc=(r.cxc||0)+x.monto;else r.cxpAux=(r.cxpAux||0)+x.monto;});
+  // Préstamos de accionistas: si el detalle de relacionadas no los trae, salen del balance (211001 + 201004)
+  es.forEach(e=>{const b=(BAL[per]||{})[e]||{},v=-(((b["211001"]||[])[3]||0)+((b["201004"]||[])[3]||0));if(v<0.005)return;
+    if([...M.values()].some(f=>f.tipo==="accionista"&&icSocDe(f.deudor,es)===e))return;
+    M.set(kN(e,"Accionistas (Pantera)","accionista"),{deudor:e,acreedor:"Accionistas (Pantera)",tipo:"accionista",monto:0,det:null,bal:Math.round(v*100)/100,cxc:null,cxpAux:null});});
   const auxDe=(soc,t)=>(DS.AUX||[]).some(a=>a.per===per&&a.soc===soc&&a.tipo===t),hayDet=!!(IC[per]||[]).length;
   return [...M.values()].map(f=>{const d=icSocDe(f.deudor,es),a=icSocDe(f.acreedor,es),interna=f.tipo==="relacionada"&&!!d&&!!a&&d!==a;
-    let monto=f.det!=null?f.det:0,dif=0,nota="",fuente=f.det!=null?"Detalle de relacionadas":"";
+    let monto=f.det!=null?f.det:f.bal!=null?f.bal:0,dif=0,nota="",fuente=f.det!=null?"Detalle de relacionadas":f.bal!=null?"balance de "+(d||f.deudor)+" (211001 + 201004)":"";
     if(f.tipo==="relacionada"){
       const cxc=f.cxc!=null?f.cxc:(a&&auxDe(a,"cxc")?0:null),cxp=f.cxpAux!=null?f.cxpAux:f.det!=null?f.det:(d&&(auxDe(d,"cxp")||hayDet)?0:null);
       monto=Math.max(cxc||0,cxp||0);
@@ -2227,8 +2260,9 @@ function accCons(mode){const acc=accOf(S.entity,mode);const E=elimDe(mode==="ini
   if(E.tot>=0.005){acc["103003"]=(acc["103003"]||0)-E.tot;acc["201003"]=(acc["201003"]||0)+E.tot;}return acc;}
 // Cuadro "quién le debe a quién" del mes, para las sociedades seleccionadas
 function icTabla(){const per=S.period,sel=new Set(selEnts());
-  if(!(IC[per]||[]).length)return emptyBox(["Debe (CxP relacionada)","Le deben (CxC relacionada)","Tipo","Saldo","Eliminación"]);
-  const R=icRows(per).filter(r=>sel.has(r.dSoc)||sel.has(r.aSoc)),E=elimDe(per),kIC=r=>r.deudor+"|"+r.acreedor+"|"+r.tipo,elim=new Set(E.filas.map(kIC));
+  const R=icRows(per).filter(r=>sel.has(r.dSoc)||sel.has(r.aSoc));
+  if(!R.length)return emptyBox(["Debe (CxP relacionada)","Le deben (CxC relacionada)","Tipo","Saldo","Eliminación"]);
+  const E=elimDe(per),kIC=r=>r.deudor+"|"+r.acreedor+"|"+r.tipo,elim=new Set(E.filas.map(kIC));
   // Control: lo que el detalle dice que se deben entre sociedades contra las cuentas 103003 / 201003 de cada una
   const cxcB={},cxpB={};R.filter(r=>r.interna).forEach(r=>{cxcB[r.aSoc]=(cxcB[r.aSoc]||0)+r.monto;cxpB[r.dSoc]=(cxpB[r.dSoc]||0)+r.monto;});
   const saldo=(e,c)=>{const v=((BAL[per]||{})[e]||{})[c];return v?v[3]:0;};
@@ -2501,7 +2535,7 @@ function renderCarga(){
   {const ks=Object.keys(D.IC||{}).filter(k=>(D.IC[k]||[]).length).sort().reverse();
     ks.forEach(k=>{const f=D.IC[k],n=f.filter(x=>x.tipo==="relacionada"&&(D.BAL[k]||{})&&icSocDe(x.deudor,Object.keys(D.BAL[k]||{}))&&icSocDe(x.acreedor,Object.keys(D.BAL[k]||{}))).length;
       inv.push(["Saldos entre compañías relacionadas",lbl(k),`${f.length} saldos · ${n} entre sociedades del grupo (se eliminan)`]);});
-    if(!ks.length)inv.push(["Saldos entre compañías relacionadas","—","Pendiente"]);}
+    if(!ks.length)inv.push(["Saldos entre compañías relacionadas","—",(D.AUX||[]).length?"Se toman de los auxiliares (cuentas 103003 y 201003) y de los balances (préstamos de accionistas 211001 y 201004); el detalle aparte es opcional":"Pendiente"]);}
   inv.push(["Deuda bancaria","—",(D.DEBT_RAW||[]).length?`${D.DEBT_RAW.length} préstamos`:"Pendiente"]);
   const X=D.DATAROOM;inv.push(["Data Room","—",X?`${X.activos.length} activos · ${X.avaluos.length} avalúos · ${X.pipeline.length} oportunidades · ${X.concentracion.renta.length} inquilinos`:"Pendiente"]);
   document.getElementById("tInv").innerHTML=`<table class="dt"><thead><tr><th>Información</th><th class="l">Fecha / mes</th><th class="l">Contenido</th></tr></thead><tbody>${inv.map(r=>`<tr><td><b style="font-weight:600">${escH(r[0])}</b></td><td class="l">${escH(r[1])}</td><td class="l"><span class="t2" style="white-space:normal">${escH(r[2])}</span></td></tr>`).join("")}</tbody></table>`;
