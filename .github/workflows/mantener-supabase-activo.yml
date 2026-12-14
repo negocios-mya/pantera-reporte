@@ -1,0 +1,42 @@
+# Mantiene activo el proyecto de Supabase del Reporte Mensual Pantera (plan gratis).
+# Cada 2 días llama a pantera_latido(), que deja registrada la actividad en la base.
+# La URL y la clave pública (anon) son las mismas que ya están dentro de index.html:
+# no son secretas (sin usuario y contraseña no abren ningún dato del reporte).
+name: Mantener Supabase activo
+
+on:
+  schedule:
+    - cron: "23 14 */2 * *"   # cada 2 días, 9:23 a. m. hora de Panamá
+  workflow_dispatch: {}        # botón "Run workflow" para probarlo a mano
+
+permissions:
+  actions: write               # solo para el paso 2 (mantener la tarea encendida)
+  contents: read
+
+jobs:
+  latido:
+    runs-on: ubuntu-latest
+    env:
+      SB_URL: https://iqxedvscxtwcqjddcvea.supabase.co
+      SB_KEY: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImlxeGVkdnNjeHR3Y3FqZGRjdmVhIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTE0Njc3NDYsImV4cCI6MjEwNzA0Mzc0Nn0.yVB-NpdREUBiBtqdzvoZWZjip1J-HIG-DmJR9M93V9g
+    steps:
+      - name: 1. Registrar actividad en Supabase
+        run: |
+          for intento in 1 2 3; do
+            if curl -fsS -m 30 -X POST "$SB_URL/rest/v1/rpc/pantera_latido" \
+                 -H "apikey: $SB_KEY" -H "Authorization: Bearer $SB_KEY" \
+                 -H "Content-Type: application/json" -d '{"p_origen":"github"}'; then
+              echo; echo "Latido registrado."; exit 0
+            fi
+            echo "Intento $intento falló; reintento en 60 s…"; sleep 60
+          done
+          echo "::error::No se pudo registrar el latido. Revisa si el proyecto de Supabase está pausado."
+          exit 1
+
+      - name: 2. Mantener esta tarea encendida
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X PUT "repos/${{ github.repository }}/actions/workflows/mantener-supabase-activo.yml/enable" \
+            && echo "Tarea confirmada como activa." || echo "No se pudo confirmar (no afecta el latido)."
