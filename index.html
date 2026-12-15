@@ -1524,6 +1524,7 @@ const Gate = (function () {
       try { await c.auth.signOut({ scope: "local" }); } catch (e) {}
       paso("gLogin"); msg(error ? "No se pudo verificar tu acceso: " + error.message : "Tu usuario no tiene acceso a este reporte. Pídelo a la administradora.", "bad"); return;
     }
+    try { c.rpc("pantera_latido", { p_origen: "dashboard" }).then(() => {}, () => {}); } catch (e) {}
     $("gCargandoTxt").textContent = "Cargando la información…";
     let D;
     try { D = await sbLeer(c, PanteraParse); }
@@ -3217,6 +3218,37 @@ async function fnUsuarios(accion, datos) {
   if (data && data.error) throw new Error(data.error);
   return data;
 }
+// ---------- Actividad de Supabase (latido para que no se pause) ----------
+async function renderLatido() {
+  const el = document.getElementById("latidoBox"); if (!el) return;
+  let d = null, error = null;
+  try { const r = await SB().rpc("pantera_latido_estado"); d = r.data; error = r.error; } catch (e) { error = e; }
+  const ORI = { github: "Automático (GitHub)", dashboard: "Inicio de sesión", manual: "Manual (botón)" };
+  const dias = s => s ? (Date.now() - new Date(s).getTime()) / 864e5 : null;
+  const hace = s => { const x = dias(s); if (x == null) return "nunca"; if (x < 1 / 24) return "hace minutos"; if (x < 1) return "hace " + Math.round(x * 24) + " h"; const n = Math.floor(x); return "hace " + n + (n === 1 ? " día" : " días"); };
+  let cls, est;
+  if (error || !d) { cls = "bad"; est = "Falta instalar el latido en Supabase (archivo pantera_latido.sql)."; }
+  else { const g = dias(d.ultimo_github);
+    if (g == null) { cls = "warn"; est = "La tarea automática de GitHub todavía no ha corrido. Revisa la pestaña Actions del repositorio."; }
+    else if (g <= 3) { cls = "ok"; est = "Activo. La tarea automática registra actividad cada 2 días."; }
+    else if (g <= 6) { cls = "warn"; est = "La tarea automática no corre desde " + hace(d.ultimo_github) + ". Revisa Actions en GitHub."; }
+    else { cls = "bad"; est = "Sin latido automático " + hace(d.ultimo_github) + ": Supabase puede pausar el proyecto. Pulsa Registrar actividad ahora y revisa Actions en GitHub."; } }
+  const rec = d && d.recientes && d.recientes.length ? d.recientes.map(r => `<tr><td class="l" style="white-space:nowrap">${escH(fFechaHora(r.fecha))}</td><td class="l">${escH(ORI[r.origen] || r.origen)}</td></tr>`).join("") : "";
+  el.innerHTML = `<div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:flex-start">
+      <div style="flex:1;min-width:260px"><h3 class="mb-1">Actividad de Supabase</h3>
+        <div class="tm" style="font-size:12.5px">En el plan gratis, Supabase pausa el proyecto tras 7 días sin actividad. Una tarea de GitHub registra un latido cada 2 días; cada inicio de sesión también cuenta.</div>
+        <div class="sb-estado ${cls}">${cls === "ok" ? "✓ " : "⚠ "}${escH(est)}</div>
+        ${d ? `<div class="tm" style="font-size:12.5px;margin-top:6px">Último latido automático: <b>${escH(d.ultimo_github ? fFechaHora(d.ultimo_github) + " (" + hace(d.ultimo_github) + ")" : "nunca")}</b> · Latidos en 30 días: <b>${d.total_30d}</b> (${d.github_30d} automáticos)</div>` : ""}
+      </div>
+      <button class="btn" id="btnLatido">Registrar actividad ahora</button></div>
+    ${rec ? `<details style="margin-top:10px"><summary class="tm" style="font-size:12.5px;cursor:pointer">Últimos latidos</summary><table class="dt" style="margin-top:6px;max-width:440px"><tbody>${rec}</tbody></table></details>` : ""}`;
+  document.getElementById("btnLatido").onclick = async ev => {
+    ev.currentTarget.disabled = true;
+    let r; try { r = await SB().rpc("pantera_latido", { p_origen: "manual" }); } catch (e) { r = { error: e }; }
+    toast(r.error ? "No se pudo registrar: " + r.error.message : "Actividad registrada en Supabase.");
+    renderLatido();
+  };
+}
 async function renderUsr() {
   const box = document.getElementById("usrBox"); if (!box || !ES_ADMIN) return;
   if (!box.querySelector('table')) box.innerHTML = '<div class="tm" style="font-size:12.5px">Cargando usuarios…</div>';
@@ -3238,6 +3270,7 @@ async function renderUsr() {
   const ACC = { crear: "Creó el usuario", rol: "Cambió el rol", nombre: "Cambió el nombre", desactivar: "Desactivó", activar: "Activó", clave: "Cambió la contraseña", eliminar: "Eliminó" };
   const log = L.map(x => `<tr><td class="l" style="white-space:nowrap">${escH(fFechaHora(x.creado_en))}</td><td class="l">${escH(x.admin || "")}</td><td class="l">${escH(ACC[x.accion] || x.accion)}</td><td class="l">${escH(x.usuario || "")}</td><td class="l">${escH(x.detalle && x.detalle.rol ? ROL_LABEL[x.detalle.rol] || x.detalle.rol : x.detalle && x.detalle.a ? (ROL_LABEL[x.detalle.de] || x.detalle.de) + " → " + (ROL_LABEL[x.detalle.a] || x.detalle.a) : "")}</td></tr>`).join("");
   box.innerHTML = `
+    <div id="latidoBox" class="card p-4 mb-4"><div class="tm" style="font-size:12.5px">Revisando actividad de Supabase…</div></div>
     <div class="card p-4 mb-4"><h3 class="mb-1">Crear usuario</h3>
       <div class="tm" style="font-size:12.5px;margin-bottom:12px">La contraseña inicial se la compartes a la persona por un medio seguro. Puede ingresar de inmediato.</div>
       <form id="uForm" class="sb-form">
@@ -3253,6 +3286,7 @@ async function renderUsr() {
     <div class="card p-4 mb-4"><h3 class="mb-3">Usuarios</h3><div class="scroll-x"><table class="dt"><thead><tr><th class="l">Nombre</th><th class="l">Correo</th><th class="l">Rol</th><th class="l">Estado</th><th class="l">Creado</th><th class="l"></th></tr></thead><tbody>${filas}</tbody></table></div></div>
     <div class="card p-4"><h3 class="mb-3">Movimientos de usuarios</h3>${L.length ? `<div class="scroll-x"><table class="dt"><thead><tr><th class="l">Fecha y hora</th><th class="l">Administradora</th><th class="l">Acción</th><th class="l">Usuario</th><th class="l">Detalle</th></tr></thead><tbody>${log}</tbody></table></div>` : '<div class="tm" style="font-size:12.5px">Sin movimientos todavía.</div>'}</div>`;
   const ocupado = async (btn, fn) => { const t = btn.textContent; btn.disabled = true; btn.textContent = "…"; try { await fn(); } catch (err) { alert(err.message); } finally { btn.disabled = false; btn.textContent = t; } };
+  renderLatido();
   document.getElementById("uGen").onclick = () => { document.getElementById("uClave").value = claveAleatoria(); };
   document.getElementById("uForm").onsubmit = e => { e.preventDefault(); const btn = document.getElementById("uCrear");
     ocupado(btn, async () => { const email = document.getElementById("uEmail").value.trim().toLowerCase(), clave = document.getElementById("uClave").value;
